@@ -1,14 +1,14 @@
 import type { ThemeId } from '../core/themes.ts'
 
 /** Everything is synthesised live: no samples to download, nothing to license. */
-interface Score { bpm: number; chords: number[][]; notes: number[]; wave: OscillatorType; cutoff: number; density: number }
-// Chords and melody as MIDI notes. Each theme is a slow four-chord loop with a pentatonic melody that fits all of it.
+interface Score { root: number; chord: number[]; notes: number[]; wave: OscillatorType; cutoff: number; pace: number }
+/** Each theme holds one wide chord while chimes wander over it. Everything is a ratio of the root, so it always agrees. */
+const score = (root: number, chord: number[], notes: number[], wave: OscillatorType, cutoff: number, pace: number): Score => ({ root, chord, notes: notes.map((n) => n * root), wave, cutoff, pace })
 const SCORE: Record<ThemeId, Score> = {
-  galaxy: { bpm: 72, wave: 'sawtooth', cutoff: 620, density: 0.36, chords: [[45, 52, 59, 61], [42, 52, 57, 61], [38, 54, 57, 64], [40, 52, 56, 59]], notes: [69, 71, 73, 76, 78, 81, 83, 85, 88] },
-  fire: { bpm: 88, wave: 'sawtooth', cutoff: 760, density: 0.42, chords: [[38, 50, 57, 65], [34, 53, 58, 62], [41, 53, 57, 60], [36, 55, 60, 64]], notes: [62, 65, 67, 69, 72, 74, 77, 79, 81] },
-  ocean: { bpm: 60, wave: 'triangle', cutoff: 1100, density: 0.32, chords: [[41, 48, 57, 64], [45, 52, 55, 60], [38, 53, 57, 60], [46, 53, 57, 62]], notes: [65, 67, 69, 72, 74, 77, 79, 81, 84] },
+  galaxy: score(110, [1, 1.5, 2.25, 3], [2, 2.25, 2.5, 3, 3.75, 4, 4.5, 5, 6], 'sawtooth', 520, 1),
+  fire: score(98, [1, 1.5, 1.782, 2.378], [2, 2.378, 2.67, 3, 3.564, 4, 4.757, 5.34, 6], 'sawtooth', 680, 0.7),
+  ocean: score(87.3, [1, 1.5, 1.875, 2.5], [2, 2.25, 2.5, 3, 3.75, 4, 4.5, 5, 7.5], 'triangle', 900, 1),
 }
-const hz = (midi: number) => 440 * 2 ** ((midi - 69) / 12)
 interface Live { hole: number; mass: number; stretch: number; chaos: number; growing: number; x: number; y: number }
 
 class Sound {
@@ -17,7 +17,7 @@ class Sound {
   level = 0
   private master!: GainNode; private mix!: GainNode; private music!: GainNode
   private room!: GainNode; private echo!: GainNode
-  private filter!: BiquadFilterNode; private bend!: ConstantSourceNode; private pads: OscillatorNode[] = []; private roots: OscillatorNode[] = []
+  private filter!: BiquadFilterNode; private bend!: ConstantSourceNode; private pads: OscillatorNode[] = []
   private hole!: GainNode; private growl!: OscillatorNode; private growlTone!: BiquadFilterNode; private wind!: BiquadFilterNode
   private charge!: OscillatorNode; private chargeGain!: GainNode
   private strings: OscillatorNode[] = []; private stringGain!: GainNode; private stringTone!: BiquadFilterNode
@@ -25,7 +25,7 @@ class Sound {
   private analyser!: AnalyserNode; private bins!: Uint8Array<ArrayBuffer>
   private tap!: MediaStreamAudioDestinationNode; private noise!: AudioBuffer
   private theme: ThemeId = 'galaxy'; private muted = false
-  private beat = 0; private nextBeat = 0; private nextCrackle = 0; private lastSet = 0; private rung = -1; private pulled = 0
+  private nextNote = 0; private lastTry = 0; private nextCrackle = 0; private lastSet = 0; private rung = -1; private pulled = 0
 
   /** Call from a click: browsers keep audio silent until then. */
   start() {
@@ -65,13 +65,12 @@ class Sound {
     left.connect(right); right.connect(back); left.connect(pan(-0.75, gain(0.5, this.mix, this.room))); right.connect(pan(0.75, gain(0.5, this.mix, this.room)))
     this.echo = gain(0.5, tone)
 
-    // Pad: four voices, each a wide detuned pair, over a sine root.
+    // The music: four voices, each a slightly detuned pair.
     this.music = gain(1, this.mix)
-    this.filter = filter('lowpass', 600, 1.1, this.music, gain(0.55, this.room))
+    this.filter = filter('lowpass', 520, 2.5, this.music, gain(0.5, this.room))
     this.bend = c.createConstantSource(); this.bend.offset.value = 0; this.bend.start()
-    for (let i = 0; i < 4; i++) for (const side of [-1, 1]) { const o = osc('sawtooth', 110, gain(0.017, pan(side * (0.25 + i * 0.2), this.filter)), side * (5 + i * 1.7)); this.bend.connect(o.detune); this.pads.push(o) }
-    this.roots = [0, 1].map((i) => { const o = osc('sine', 55, gain(i ? 0.022 : 0.04, this.music)); this.bend.connect(o.detune); return o })
-    osc('sine', 0.07, gain(140, this.filter.frequency as unknown as AudioNode))     // the pad breathes
+    const pad = gain(0.044, this.filter)
+    for (let i = 0; i < 8; i++) { const o = osc('sawtooth', 110, pad, i % 2 ? 7 : -7); this.bend.connect(o.detune); this.pads.push(o) }
 
     // Black hole: a growl that flutters, with wind falling into it.
     this.hole = gain(0, this.mix, gain(0.25, this.room))
@@ -93,7 +92,6 @@ class Sound {
     })
 
     document.addEventListener('visibilitychange', () => { void (document.hidden ? c.suspend() : c.resume()) })
-    this.nextBeat = c.currentTime + 0.4
     this.setTheme(this.theme); this.setMuted(this.muted, 1.2)
   }
 
@@ -102,18 +100,17 @@ class Sound {
   setTheme(t: ThemeId) {
     this.theme = t; if (!this.ctx) return
     const now = this.ctx.currentTime
-    this.pads.forEach((o) => { o.type = SCORE[t].wave })
-    this.chord(now, 0.5)
+    this.pads.forEach((o, i) => { o.type = SCORE[t].wave; o.frequency.setTargetAtTime(SCORE[t].root * SCORE[t].chord[i >> 1], now, 0.6) })
     for (const k of Object.keys(this.beds) as ThemeId[]) this.beds[k].gain.setTargetAtTime(k === t ? 1 : 0, now, 0.9)
-  }
-  private chord(at: number, glide: number) {
-    const s = SCORE[this.theme], ch = s.chords[(this.beat >> 4) % 4]
-    this.pads.forEach((o, i) => o.frequency.setTargetAtTime(hz(ch[i >> 1]), at, glide))
-    this.roots.forEach((o, i) => o.frequency.setTargetAtTime(hz(ch[0] + i * 12), at, glide * 0.5))
   }
 
   update(l: Live) {
-    const c = this.ctx; if (!c || c.state !== 'running') { this.level *= 0.9; return }
+    const c = this.ctx; if (!c) { this.level *= 0.9; return }
+    if (c.state !== 'running') {                              // some browsers pause sound on their own; keep asking for it back
+      this.level *= 0.9
+      if (performance.now() - this.lastTry > 1000) { this.lastTry = performance.now(); void c.resume() }
+      return
+    }
     const t = c.currentTime, s = SCORE[this.theme]
     this.play(t, l, s)
 
@@ -129,13 +126,13 @@ class Sound {
     if (t - this.lastSet > 0.03) {                            // 30 control updates a second are plenty; the audio thread smooths them
       this.lastSet = t
       const set = (p: AudioParam, v: number, k = 0.06) => p.setTargetAtTime(v, t, k)
-      set(this.filter.frequency, Math.max(120, s.cutoff * 2 ** (l.y * 0.9 + Math.max(l.stretch, 0) * 0.8 - l.hole * 1.7)))
-      set(this.bend.offset, -l.hole * 180 + l.stretch * 60 + l.chaos * 14)
+      set(this.filter.frequency, Math.max(120, s.cutoff * 2 ** (l.y * 0.9 + Math.max(l.stretch, 0) * 1.3 - l.hole * 1.4)))
+      set(this.bend.offset, -l.hole * 220 + l.stretch * 260 + l.chaos * 14)
       set(this.hole.gain, l.hole * 0.17); set(this.growlTone.frequency, 110 + 260 * l.mass); set(this.wind.frequency, 260 + 1100 * l.mass, 0.2)
-      const root = hz(s.chords[(this.beat >> 4) % 4][0] + 24)
+      const root = s.root * 2
       set(this.charge.frequency, root * (1 + l.growing * 0.75)); set(this.chargeGain.gain, l.growing > 0 ? 0.035 : 0, 0.05)
       set(this.stringGain.gain, Math.min(1, pull * 1.4) * 0.55, 0.12); set(this.stringTone.frequency, 700 + pull * 2200)
-      this.strings.forEach((o, i) => set(o.frequency, root * [1, 1.5, 2, 3][i] * 2 ** (l.stretch * 0.25), 0.09))
+      this.strings.forEach((o, i) => set(o.frequency, root * [1, 1.5, 2, 3][i] * 2 ** (l.stretch * 260 / 1200), 0.09))
       if (this.theme === 'fire' && t > this.nextCrackle) { this.nextCrackle = t + 0.03 + Math.random() ** 2 * 0.35; this.burst(1600 + Math.random() * 4200, 0.05 + Math.random() * 0.12, 0.018 + Math.random() * 0.03, 'bandpass', Math.random() * 1.6 - 0.8) }
       this.analyser.getByteFrequencyData(this.bins)
       let e = 0; for (let i = 1; i < 60; i++) e += this.bins[i]
@@ -143,38 +140,32 @@ class Sound {
       this.level += (target - this.level) * (target > this.level ? 0.55 : 0.14)
     }
   }
-  /** Melody and chords, placed on the audio clock slightly ahead, so a busy frame never makes the music stumble. */
+  /** Chimes at an unhurried, uneven pace, placed on the audio clock so a busy frame never makes them stumble. */
   private play(t: number, l: Live, s: Score) {
-    const eighth = 30 / s.bpm
-    if (this.nextBeat < t - 1) this.nextBeat = t
-    while (this.nextBeat < t + 0.15) {
-      const at = Math.max(this.nextBeat, t), b = this.beat++
-      if (b % 16 === 0) this.chord(at, 0.35)
-      const strong = b % 4 === 0
-      if (l.hole < 0.35 && Math.random() < s.density * (strong ? 1.5 : 0.8)) {
-        const reach = Math.round((l.y + 1) * 2)                 // a raised hand plays higher
-        this.bell(s.notes[Math.min(s.notes.length - 1, ((Math.random() * 6) | 0) + (reach >> 1))], strong ? 0.05 : 0.032, Math.random() * 1.4 - 0.7, 2.4, at)
-      }
-      if (b % 8 === 0) this.thump(hz(s.chords[(b >> 4) % 4][0]), 0.09, at)
-      this.nextBeat += eighth
-    }
+    if (t < this.nextNote) return
+    this.nextNote = t + (0.35 + Math.random() * 1.5) * s.pace
+    if (l.hole < 0.3) this.chime(s.notes[(Math.random() * s.notes.length) | 0], 0.05, Math.random() * 1.4 - 0.7, 1.6, t + 0.02)
+  }
+  private chime(f: number, v: number, side: number, len: number, at: number) {
+    const c = this.ctx!, p = c.createStereoPanner(), dry = c.createGain(); p.pan.value = side; dry.gain.value = 0.35
+    p.connect(this.room); p.connect(dry).connect(this.music)
+    ;[[1, 1], [2.756, 0.32], [5.404, 0.12]].forEach(([r, a]) => {
+      const o = c.createOscillator(), g = c.createGain(), end = at + len / Math.sqrt(r); o.frequency.value = f * r
+      g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(v * a, at + 0.006); g.gain.exponentialRampToValueAtTime(1e-4, end)
+      o.connect(g).connect(p); o.start(at); o.stop(end)
+      if (r === 1) o.onended = () => { p.disconnect(); dry.disconnect() }
+    })
   }
 
   /** Two-operator FM bell: bright at the strike, pure as it rings. */
-  private bell(note: number, v: number, side: number, len: number, at: number) {
-    const c = this.ctx!, f = hz(note), o = c.createOscillator(), m = c.createOscillator(), depth = c.createGain(), g = c.createGain(), p = c.createStereoPanner()
+  private bell(f: number, v: number, side: number, len: number, at: number) {
+    const c = this.ctx!, o = c.createOscillator(), m = c.createOscillator(), depth = c.createGain(), g = c.createGain(), p = c.createStereoPanner()
     o.frequency.value = f; m.frequency.value = f * 3.01; m.connect(depth).connect(o.frequency)
     depth.gain.setValueAtTime(f * 2.1, at); depth.gain.exponentialRampToValueAtTime(f * 0.02, at + len * 0.35)
     g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(v, at + 0.004); g.gain.exponentialRampToValueAtTime(1e-4, at + len)
     p.pan.value = Math.max(-1, Math.min(1, side))
     o.connect(g).connect(p); p.connect(this.music); p.connect(this.echo); p.connect(this.room)
     o.start(at); m.start(at); o.stop(at + len); m.stop(at + len); o.onended = () => p.disconnect()
-  }
-  private thump(f: number, v: number, at: number) {
-    const c = this.ctx!, o = c.createOscillator(), g = c.createGain()
-    o.frequency.setValueAtTime(f * 1.8, at); o.frequency.exponentialRampToValueAtTime(f, at + 0.07)
-    g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(v, at + 0.008); g.gain.exponentialRampToValueAtTime(1e-4, at + 0.55)
-    o.connect(g).connect(this.music); o.start(at); o.stop(at + 0.56); o.onended = () => g.disconnect()
   }
   private burst(freq: number, v: number, len: number, type: BiquadFilterType, side = 0, to?: number) {
     const c = this.ctx!, t = c.currentTime, s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain(), p = c.createStereoPanner()
@@ -200,7 +191,7 @@ class Sound {
     o.connect(g).connect(this.mix); o.start(t); o.stop(t + 2.4); o.onended = () => g.disconnect()
     this.burst(9000, 0.42 * v, 0.09, 'highpass')                                   // crack
     this.burst(5200, 0.4 * v, 3.2, 'lowpass', -0.6, 70); this.burst(4300, 0.4 * v, 2.8, 'lowpass', 0.6, 60)   // blast, wide
-    ;[8, 6, 7, 5, 4, 6, 3].forEach((k, i) => this.bell(n[k] + 12, 0.045, (i % 2 ? 1 : -1) * 0.8, 3, t + 0.28 + i * 0.11))   // falling sparks
+    ;[8, 6, 7, 5, 4, 6, 3].forEach((k, i) => this.bell(n[k] * 2, 0.045, (i % 2 ? 1 : -1) * 0.8, 3, t + 0.28 + i * 0.11))   // falling sparks
   }
 }
 export const sound = new Sound()
