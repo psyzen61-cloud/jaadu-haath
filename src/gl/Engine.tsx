@@ -1,8 +1,8 @@
 import { useEffect, useMemo } from 'react'
 import { useFrame, useThree } from '@react-three/fiber'
 import {
-  AdditiveBlending, BufferAttribute, BufferGeometry, FloatType, GLSL3, HalfFloatType, LinearFilter, Matrix4, Mesh,
-  NearestFilter, NoBlending, OrthographicCamera, PerspectiveCamera, RGBAFormat, Scene, ShaderMaterial, DataTexture,
+  AdditiveBlending, BufferAttribute, BufferGeometry, FloatType, GLSL3, HalfFloatType, LinearFilter, LineSegments, Matrix4, Mesh,
+  NearestFilter, NoBlending, OrthographicCamera, PerspectiveCamera, Points, RGBAFormat, Scene, ShaderMaterial, DataTexture,
   Vector2, Vector3, Vector4, WebGLRenderTarget, type IUniform, type Texture, type WebGLRenderer,
 } from 'three'
 import { MAX_STARS, fullscreenVertex, simFragment } from './simulation.glsl.ts'
@@ -14,28 +14,18 @@ import { ui } from '../core/store.ts'
 import { input } from '../input/input.ts'
 import { animateHands } from '../input/camera.ts'
 import { sound } from '../audio/sound.ts'
+import { perf } from '../core/perf.ts'
+import { baseDpr, FLOOR, Governor, gridSize } from './quality.ts'
 
 const LINKS = [0, 1, 1, 2, 2, 3, 3, 4, 0, 5, 5, 6, 6, 7, 7, 8, 5, 9, 9, 10, 10, 11, 11, 12, 9, 13, 13, 14, 14, 15, 15, 16, 13, 17, 17, 18, 18, 19, 19, 20, 0, 17]
 const POINTS = 21 * 2 + 4
 const MIPS = 6
-export const FLOOR = 25600
-
-export const perf = { fps: 0, count: 0, dpr: 1 }
-
-/** 65,536 particles on desktop, 25,600 on phones and small machines. `?q=160` or `?q=320` overrides it. */
-function chooseSize() {
-  const q = Number(new URLSearchParams(location.search).get('q'))
-  if (q >= 160 && q <= 512) return Math.round(q)
-  const small = matchMedia('(pointer: coarse)').matches || (navigator.hardwareConcurrency || 8) <= 4
-  return small ? 160 : 256
-}
-
 const u = <T,>(value: T): IUniform<T> => ({ value })
 const pass = (fragmentShader: string, uniforms: Record<string, IUniform>) =>
   new ShaderMaterial({ glslVersion: GLSL3, vertexShader: fullscreenVertex, fragmentShader, uniforms, depthTest: false, depthWrite: false, blending: NoBlending })
 
 function build(gl: WebGLRenderer) {
-  const N = chooseSize(), count = N * N
+  const N = gridSize(), count = N * N
   const float = gl.extensions.has('EXT_color_buffer_float')
   const simTarget = () => new WebGLRenderTarget(N, N, { count: 2, type: float ? FloatType : HalfFloatType, format: RGBAFormat, minFilter: NearestFilter, magFilter: NearestFilter, depthBuffer: false })
   const hdr = () => new WebGLRenderTarget(4, 4, { type: HalfFloatType, minFilter: LinearFilter, magFilter: LinearFilter, depthBuffer: false })
@@ -118,12 +108,14 @@ function build(gl: WebGLRenderer) {
     }
     return rt.up[0].texture
   }
+  const objects = [new Points(sky, skyMat), new Points(particles, particleMat), new Points(stars, starMat), new LineSegments(bones, boneMat), new Points(joints, jointMat)]
+  objects.forEach((o) => { o.frustumCulled = false; o.matrixAutoUpdate = false })
   const dispose = () => {
     ;[particles, stars, sky, joints, bones, tri].forEach((x) => x.dispose())
     ;[sim, particleMat, starMat, skyMat, jointMat, boneMat, ...Object.values(post)].forEach((x) => x.dispose())
     ;[rt.scene, rt.nebula, ...rt.trail, ...rt.down, ...rt.up, ...simRT].forEach((x) => x.dispose()); tSeed.dispose()
   }
-  return { N, count, g, sim, simRT, particles, particleMat, stars, starMat, sky, skyMat, joints, bones, jointMat, boneMat, post, rt, draw, resize, bloom, dispose }
+  return { count, g, sim, simRT, particles, particleMat, joints, bones, objects, post, rt, draw, resize, bloom, dispose }
 }
 
 const tmp = new Vector3(), look = new Vector3()
@@ -135,13 +127,15 @@ export function Engine() {
   const st = useMemo(() => ({
     time: 40, flip: 0, reset: 2, from: ui().theme, to: ui().theme, morph: 0, yaw: 0.6, pitch: 0.95, dist: 21, y: 0, px: 0, py: 0,
     pal: THEMES[ui().theme].colors.map((c) => new Vector3(...(c as [number, number, number]))), keep: 0.02, exposure: 1, bloom: 0.5,
-    sum: 0, n: 0, slow: 0, settle: 0, frames: 0, clock: 0,
-    levels: [2, 1.5, 1.25, 1, 0.8].filter((l) => l < Math.min(devicePixelRatio || 1, 2)),
+    frames: 0, clock: 0, dt: 1 / 60, governor: new Governor(), w: 0, h: 0,
   }), [])
 
   useFrame((state, delta) => {
     const camera = state.camera as PerspectiveCamera
-    const now = performance.now(), dt = Math.min(Math.max(delta, 1 / 240), 1 / 30)
+    const now = performance.now(), real = Math.min(Math.max(delta, 1 / 240), 1 / 30)
+    // Browser timestamps jitter by a millisecond or two; evening them out keeps slow motion silky.
+    st.dt += (real - st.dt) * (Math.abs(real - st.dt) > 0.006 ? 1 : 0.2)
+    const dt = st.dt
     const theme = THEMES[ui().theme]
     st.time += dt
     const ease = (r: number) => 1 - Math.exp(-dt * r)
@@ -149,15 +143,13 @@ export function Engine() {
     // ---- Watch the frame rate; trade resolution first, then particles, never below the 25k floor.
     st.frames++; st.clock += delta
     if (st.clock >= 0.5) { perf.fps = st.frames / st.clock; st.frames = 0; st.clock = 0 }
-    if (delta < 0.4 && ui().recording === null) { st.sum += delta; st.n++ }
-    if (st.n >= 80) {
-      const avg = st.sum / st.n; st.sum = 0; st.n = 0
-      if (++st.settle > 1 && avg > 1 / 53) {
-        const next = st.levels.shift()
-        if (next) setDpr(next)
-        else if (e.particles.drawRange.count > FLOOR) e.particles.setDrawRange(0, Math.max(FLOOR, Math.round(e.particles.drawRange.count * 0.6)))
-        st.settle = 0
-      }
+    const quality = st.governor
+    if ((ui().recording === null && quality.tick(delta)) || st.w !== state.size.width || st.h !== state.size.height) {
+      st.w = state.size.width; st.h = state.size.height
+      setDpr(Math.max(0.6, baseDpr(st.w, st.h) * quality.sharpness))
+      e.particles.setDrawRange(0, Math.min(e.count, Math.max(FLOOR, Math.round(e.count * quality.share))))
+      perf.step = quality.step
+      if (ui().lite !== quality.step > 0) ui().set({ lite: quality.step > 0 })
     }
     const shown = e.particles.drawRange.count
     perf.count = shown; perf.dpr = state.viewport.dpr
@@ -232,15 +224,7 @@ export function Engine() {
     e.draw(e.post.comp, null)
   }, 1)
 
-  return (
-    <>
-      <points geometry={e.sky} material={e.skyMat} frustumCulled={false} />
-      <points geometry={e.particles} material={e.particleMat} frustumCulled={false} />
-      <points geometry={e.stars} material={e.starMat} frustumCulled={false} />
-      <lineSegments geometry={e.bones} material={e.boneMat} frustumCulled={false} />
-      <points geometry={e.joints} material={e.jointMat} frustumCulled={false} />
-    </>
-  )
+  return e.objects.map((o) => <primitive key={o.uuid} object={o} />)
 }
 const size2 = new Vector2()
 
@@ -248,12 +232,12 @@ function writeHands(joints: BufferGeometry, bones: BufferGeometry) {
   const a = joints.getAttribute('joint') as BufferAttribute, b = bones.getAttribute('joint') as BufferAttribute
   const A = a.array as Float32Array, B = b.array as Float32Array
   A.fill(0); B.fill(0)
-  input.hands.slice(0, 2).forEach((h, i) => {
-    const j = h.joints!, tip = (n: number) => n > 0 && n % 4 === 0
-    const hot = h.gesture === 'none' ? 0.55 : 1
-    for (let n = 0; n < 21; n++) A.set([j[n * 2], j[n * 2 + 1], tip(n) ? 16 : 9, h.presence * hot * (tip(n) ? 0.9 : 0.5)], (i * 21 + n) * 4)
-    LINKS.forEach((n, q) => B.set([j[n * 2], j[n * 2 + 1], 1, h.presence * hot], (i * LINKS.length + q) * 4))
-  })
+  const put = (T: Float32Array, at: number, x: number, y: number, size: number, alpha: number) => { T[at] = x; T[at + 1] = y; T[at + 2] = size; T[at + 3] = alpha }
+  for (let i = 0; i < Math.min(2, input.hands.length); i++) {
+    const h = input.hands[i], j = h.joints!, hot = h.presence * (h.gesture === 'none' ? 0.55 : 1)
+    for (let n = 0; n < 21; n++) { const tip = n > 0 && n % 4 === 0; put(A, (i * 21 + n) * 4, j[n * 2], j[n * 2 + 1], tip ? 16 : 9, hot * (tip ? 0.9 : 0.5)) }
+    for (let q = 0; q < LINKS.length; q++) put(B, (i * LINKS.length + q) * 4, j[LINKS[q] * 2], j[LINKS[q] * 2 + 1], 1, hot)
+  }
   let i = 42
   for (const p of input.pointers.values()) { if (i >= POINTS) break; A.set([p.x, p.y, p.gesture === 'none' ? 14 : 24, p.gesture === 'none' ? 0.35 : 0.9], i++ * 4) }
   a.needsUpdate = true; b.needsUpdate = true

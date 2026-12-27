@@ -100,7 +100,7 @@ class Director {
 
     // Black hole opens over about a second and keeps gaining mass while it is held.
     const h = holeOn ? 1 : 0
-    this.hole.w += (h - this.hole.w) * (1 - Math.exp(-dt * (holeOn ? 1.9 : 4.2)))
+    this.hole.w += (h - this.hole.w) * (1 - Math.exp(-dt * (holeOn ? 3 : 4.2)))
     if (!holeOn && this.hole.w < 0.012) this.hole.w = 0
     this.holeMass = holeOn ? Math.min(1, this.holeMass + dt * 0.22) : this.holeMass * Math.exp(-dt * 2)
 

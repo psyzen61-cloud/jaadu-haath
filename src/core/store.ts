@@ -12,6 +12,10 @@ interface UI {
   active: Tool | null
   camera: CameraState
   cameraError: string
+  /** Hand tracker download, 0 to 100. */
+  loading: number
+  /** Set when the device struggles: the interface drops its blur. */
+  lite: boolean
   hands: number
   preview: boolean
   muted: boolean
@@ -24,7 +28,7 @@ interface UI {
 }
 export const useUI = create<UI>((set) => ({
   entered: false, theme: 'galaxy', tool: 'star', active: null,
-  camera: 'off', cameraError: '', hands: 0, preview: true,
+  camera: 'off', cameraError: '', loading: 0, lite: false, hands: 0, preview: true,
   muted: false, hidden: false, help: false, recording: null, clip: null, notice: '', set,
 }))
 export const ui = () => useUI.getState()

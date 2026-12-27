@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classify, Debounce, NovaTrigger, OneEuro, type P3 } from '../src/input/gestures.ts'
+import { classify, Debounce, lead, NovaTrigger, OneEuro, type P3 } from '../src/input/gestures.ts'
 
 // A flat right hand in palm units: wrist at the origin, fingers pointing up.
 const open = (): P3[] => {
@@ -31,4 +31,22 @@ test('supernova fires once per opening, never from flicker or a finished stretch
   assert.equal(run('open', 1), 1); run('none', 0.1); assert.equal(run('open', 1), 0)
   run('none', 0.4); assert.equal(run('open', 1), 1); run('fist', 0.1); assert.equal(run('open', 1), 1)
   run('none', 1, true); run('none', 0.3); assert.equal(run('open', 1), 0); run('none', 0.4); assert.equal(run('open', 1), 1)
+})
+test('running ahead tracks a moving hand better, and keeps a still one still', () => {
+  // A hand sweeping at 1 Hz, seen 30 times a second, 60 ms late.
+  const at = (ms: number) => Math.sin((ms / 1000) * 2 * Math.PI) * 0.8
+  const miss = (f: OneEuro, use: boolean, ease: number) => {
+    let shown = 0, target = 0, v = 0, shot = 0, sum = 0, n = 0, next = 0
+    for (let t = 0; t < 4000; t += 16.7) {
+      if (t >= next) { shot = t - 60; target = f.next(at(shot), shot); v = f.speed; next += 33.3 }
+      const aim = target + (use ? lead(v, (t - shot + 25) / 1000) : 0)
+      shown += (aim - shown) * (1 - Math.exp(-0.0167 * ease))
+      if (t > 1000) { sum += Math.abs(shown - at(t)); n++ }
+    }
+    return sum / n
+  }
+  const before = 0.338 /* the first release, same hand */, after = miss(new OneEuro(), true, 60)
+  console.log(`mean miss: before ${before.toFixed(3)}, after ${after.toFixed(3)}`)
+  assert.ok(after < before * 0.5)
+  assert.ok(Math.abs(lead(0.03, 0.09)) < 0.001)
 })

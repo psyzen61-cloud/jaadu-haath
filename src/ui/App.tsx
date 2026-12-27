@@ -1,19 +1,17 @@
-import { createElement, memo, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { Canvas } from '@react-three/fiber'
-import { Engine, perf } from '../gl/Engine.tsx'
+import { createElement, lazy, memo, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { perf } from '../core/perf.ts'
 import { THEMES, THEME_ORDER, type ThemeId } from '../core/themes.ts'
 import { ui, useUI, type Tool } from '../core/store.ts'
 import { bindPointer } from '../input/pointer.ts'
 import { input } from '../input/input.ts'
-import { startCamera, stopCamera, video, stats } from '../input/camera.ts'
+import { prepareHands, startCamera, stopCamera, video, stats } from '../input/camera.ts'
 import { sound } from '../audio/sound.ts'
-import { canRecord, CLIP_SECONDS, dropClip, saveClip, setCanvas, shareable, shareClip, toggleRecording } from '../core/recorder.ts'
-import { director } from '../core/director.ts'
+import { canRecord, CLIP_SECONDS, dropClip, saveClip, shareable, shareClip, toggleRecording } from '../core/recorder.ts'
 import { Help } from './Help.tsx'
 import { icons } from './icons.tsx'
 
 const debug = new URLSearchParams(location.search).has('debug')
-if (debug) Object.assign(window, { __jaadu: { input, director, ui, perf, stats, sound } })
+if (debug) Object.assign(window, { __jaadu: { input, ui, perf, stats, sound } })
 
 const TOOLS: { id: Tool; name: string; hand: string; byHand: string; byPointer: string }[] = [
   { id: 'star', name: 'Star', hand: 'Pinch', byHand: 'Hold the pinch to grow it, let go to set it free', byPointer: 'Press and hold to grow a star, let go to set it free' },
@@ -26,6 +24,13 @@ const enter = (withCamera: boolean) => {
   sound.start()
   ui().set({ entered: true })
   if (withCamera) void startCamera()
+}
+/** Replay a button pressed on the static first screen. The camera prompt works; sound may wait for the next click. */
+export function early() {
+  const w = window as unknown as { jaaduReady?: boolean; jaaduEarly?: string }
+  w.jaaduReady = true
+  if (w.jaaduEarly === 'How to use') ui().set({ help: true })
+  else if (w.jaaduEarly) enter(w.jaaduEarly === 'Use my hands')
 }
 const setTheme = (t: ThemeId) => { ui().set({ theme: t }); sound.setTheme(t) }
 const setMuted = (m: boolean) => { ui().set({ muted: m }); sound.setMuted(m) }
@@ -50,31 +55,39 @@ function useKeys() {
   }, [])
 }
 
-/** Never re-renders: the engine owns resolution, and a fresh dpr prop would undo its choice. */
-const Universe = memo(() => (
-  <Canvas flat linear dpr={[1, 2]} camera={{ fov: 50, near: 0.1, far: 120, position: [0, 10, 16] }}
-    gl={{ antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance' }}
-    onCreated={({ gl }) => { gl.autoClear = false; setCanvas(gl.domElement) }}>
-    <Engine />
-  </Canvas>
-))
+/** The 3D code is a separate download, requested at once, so the title and buttons never wait for it. */
+const engine = import('../gl/Universe.tsx')
+const Universe = memo(lazy(() => engine))
+
+const saver = () => (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData
+/** Fetch the hand tracker while the title is being read. Phones and data savers wait for the button instead. */
+function useWarmUp() {
+  useEffect(() => {
+    if (matchMedia('(pointer: coarse)').matches || saver() || !navigator.mediaDevices?.getUserMedia) return
+    let timer = 0
+    void engine.then(() => { timer = window.setTimeout(() => void prepareHands().catch(() => {}), 600) }, () => {})
+    return () => clearTimeout(timer)
+  }, [])
+}
 
 export function App() {
   const s = useUI()
   const stage = useRef<HTMLDivElement>(null)
   const [webgl, setWebgl] = useState(true)
   useKeys()
+  useWarmUp()
   useEffect(() => bindPointer(stage.current!), [])
+  useEffect(() => { const wake = () => { if (ui().entered) sound.start() }; window.addEventListener('pointerdown', wake); return () => window.removeEventListener('pointerdown', wake) }, [])
   useEffect(() => { if (!document.createElement('canvas').getContext('webgl2')) setWebgl(false) }, [])
   useEffect(() => { if (!s.notice) return; const t = setTimeout(() => ui().set({ notice: '' }), 5000); return () => clearTimeout(t) }, [s.notice])
   const [a, b, c] = THEMES[s.theme].css
   const vars = { '--hot': a, '--body': b, '--edge': c } as CSSProperties
 
   return (
-    <div className={`app ${s.entered ? 'in' : ''} ${s.hidden ? 'bare' : ''}`} style={vars}>
+    <div className={`app ${s.entered ? 'in' : ''} ${s.hidden ? 'bare' : ''} ${s.lite ? 'lite' : ''}`} style={vars}>
       <div ref={stage} className="stage">
         {webgl && (
-          <Universe />
+          <Suspense><Universe /></Suspense>
         )}
       </div>
       {!webgl && <p className="fatal">Jaadu Haath needs WebGL 2. Turn on hardware acceleration, or open it in a recent version of Chrome, Edge, Firefox or Safari.</p>}
@@ -167,7 +180,7 @@ function Record() {
 }
 
 function CameraPane() {
-  const { camera, cameraError, preview, hands } = useUI()
+  const { camera, cameraError, preview, hands, loading } = useUI()
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => { if (camera === 'on' && preview) box.current?.appendChild(video) }, [camera, preview])
   if (camera === 'on') return (
@@ -185,7 +198,7 @@ function CameraPane() {
       {cameraError && <p>{cameraError}</p>}
       <div className="row">
         <button disabled={camera === 'starting'} onClick={() => void startCamera()}>
-          {icons.hand}{camera === 'starting' ? 'Starting hand tracking…' : cameraError ? 'Try the camera again' : 'Use my hands'}
+          {icons.hand}{camera === 'starting' ? (loading < 100 ? `Loading hand tracking ${loading}%` : 'Starting the camera…') : cameraError ? 'Try the camera again' : 'Use my hands'}
         </button>
       </div>
     </aside>
@@ -214,6 +227,6 @@ function Clip() {
 
 function Meter() {
   const [t, set] = useState('')
-  useEffect(() => { const i = setInterval(() => set(`${perf.fps.toFixed(0)} fps, ${perf.count.toLocaleString()} particles, ${perf.dpr}x, tracking ${stats.trackMs.toFixed(0)} ms ${stats.delegate}`), 500); return () => clearInterval(i) }, [])
+  useEffect(() => { const i = setInterval(() => set(`${perf.fps.toFixed(0)} fps, ${perf.count.toLocaleString()} particles, ${perf.dpr}x, step ${perf.step}, tracking ${stats.trackMs.toFixed(0)} ms ${stats.delegate}`), 500); return () => clearInterval(i) }, [])
   return <output className="meter">{t}</output>
 }

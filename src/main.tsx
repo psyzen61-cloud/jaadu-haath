@@ -3,6 +3,7 @@ import '@fontsource/yatra-one/400.css'
 import '@fontsource/mukta/400.css'
 import '@fontsource/mukta/600.css'
 import './ui/style.css'
-import { App } from './ui/App.tsx'
+import { App, early } from './ui/App.tsx'
 
 createRoot(document.getElementById('root')!).render(<App />)
+early()

@@ -73,5 +73,6 @@ Add `?debug` for frame rate, particle count and tracking time. `?q=320` sets the
 
 ## Performance
 
-65,536 particles on desktop, 25,600 on phones and machines with four cores or fewer. If the frame rate falls below about
-53 fps, resolution drops first, then particle count, never below 25,600. Quality is locked while recording.
+- **Opening:** the title is plain HTML and paints before any script. The 3D code loads next, then the hand tracker while the title is on screen. The tracker is kept in the browser's cache store, so a second visit does not download it again.
+- **Drawing:** 65,536 particles on desktop, 25,600 on phones and machines with four cores or fewer. Resolution starts within a pixel budget. If frames still run late, interface blur goes first, then resolution, then particles, never below 25,600. Quality is locked while recording.
+- **Response:** tracking runs in a worker on the newest camera frame only, and the picture runs slightly ahead of the last sample to hide the camera's delay.

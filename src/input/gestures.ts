@@ -34,7 +34,7 @@ export class Debounce {
   private next: Gesture = 'none'
   private since = 0
   private hold: Record<Gesture, number>
-  constructor(hold: Record<Gesture, number> = { none: 90, pinch: 60, fist: 110, open: 170 }) { this.hold = hold }
+  constructor(hold: Record<Gesture, number> = { none: 70, pinch: 30, fist: 60, open: 100 }) { this.hold = hold }
   update(g: Gesture, now: number) {
     if (g !== this.next) { this.next = g; this.since = now }
     if (this.next !== this.value && now - this.since >= this.hold[this.next]) this.value = this.next
@@ -42,16 +42,26 @@ export class Debounce {
   }
 }
 
+/** How far to run ahead of the last sample. Slow drift is left alone, so a resting hand stays still. */
+export function lead(speed: number, seconds: number) {
+  const s = Math.abs(speed)
+  return speed * Math.min(seconds, 0.13) * 0.55 * (s / (s + 0.35))
+}
+
 /** One Euro filter: steady when the hand is still, quick when it moves. */
 export class OneEuro {
-  private x?: number; private dx = 0; private t = 0
+  /** Units per second, from the raw samples, so that it does not lag like the smoothed position does. */
+  speed = 0
+  private x?: number; private raw = 0; private dx = 0; private t = 0
   private min: number; private beta: number
-  constructor(min = 1.6, beta = 6) { this.min = min; this.beta = beta }
+  constructor(min = 2.2, beta = 6) { this.min = min; this.beta = beta }
   next(v: number, now: number) {
-    if (this.x === undefined) { this.x = v; this.t = now; return v }
+    if (this.x === undefined) { this.x = this.raw = v; this.t = now; return v }
     const dt = Math.max((now - this.t) / 1000, 1e-3); this.t = now
     const a = (f: number) => 1 / (1 + 1 / (2 * Math.PI * f * dt))
-    this.dx += ((v - this.x) / dt - this.dx) * a(1)
+    this.dx += ((v - this.x) / dt - this.dx) * a(3)
+    this.speed += ((v - this.raw) / dt - this.speed) * a(8)
+    this.raw = v
     this.x += (v - this.x) * a(this.min + this.beta * Math.abs(this.dx))
     return this.x
   }
