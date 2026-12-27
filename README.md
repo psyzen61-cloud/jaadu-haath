@@ -69,7 +69,7 @@ Add `?debug` for frame rate, particle count and tracking time. `?q=320` sets the
 - `src/gl/Engine.tsx`: frame loop (simulate, draw, trails, bloom, lens and tone mapping) and automatic quality.
 - `src/core/director.ts`: turns gestures into stars, black holes, supernovas and stretching.
 - `src/input/`: MediaPipe worker, gesture classifier, mouse and touch.
-- `src/audio/sound.ts`: synthesised sound. `src/core/recorder.ts`: 10-second capture.
+- `src/audio/sound.ts`: music player and live gesture sounds. `scripts/music.py`: composes the three tracks in `public/music`. `src/core/recorder.ts`: 10-second capture.
 
 ## Performance
 

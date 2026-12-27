@@ -19,6 +19,8 @@ interface UI {
   hands: number
   preview: boolean
   muted: boolean
+  /** The browser is blocking sound until the next tap. */
+  silent: boolean
   hidden: boolean
   help: boolean
   recording: number | null
@@ -29,6 +31,6 @@ interface UI {
 export const useUI = create<UI>((set) => ({
   entered: false, theme: 'galaxy', tool: 'star', active: null,
   camera: 'off', cameraError: '', loading: 0, lite: false, hands: 0, preview: true,
-  muted: false, hidden: false, help: false, recording: null, clip: null, notice: '', set,
+  muted: false, silent: false, hidden: false, help: false, recording: null, clip: null, notice: '', set,
 }))
 export const ui = () => useUI.getState()

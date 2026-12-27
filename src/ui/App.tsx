@@ -5,7 +5,7 @@ import { ui, useUI, type Tool } from '../core/store.ts'
 import { bindPointer } from '../input/pointer.ts'
 import { input } from '../input/input.ts'
 import { prepareHands, startCamera, stopCamera, video, stats } from '../input/camera.ts'
-import { sound } from '../audio/sound.ts'
+import { fetchMusic, sound } from '../audio/sound.ts'
 import { canRecord, CLIP_SECONDS, dropClip, saveClip, shareable, shareClip, toggleRecording } from '../core/recorder.ts'
 import { Help } from './Help.tsx'
 import { icons } from './icons.tsx'
@@ -77,7 +77,9 @@ export function App() {
   useKeys()
   useWarmUp()
   useEffect(() => bindPointer(stage.current!), [])
-  useEffect(() => { const wake = () => { if (ui().entered) sound.start() }; window.addEventListener('pointerdown', wake); return () => window.removeEventListener('pointerdown', wake) }, [])
+  useEffect(() => { const wake = () => { if (ui().entered) sound.start() }; const on = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']   /* phones only accept the end of a touch */
+    on.forEach((e) => window.addEventListener(e, wake)); return () => on.forEach((e) => window.removeEventListener(e, wake)) }, [])
+  useEffect(() => { if (!saver()) void engine.then(() => fetchMusic('galaxy')).catch(() => {}) }, [])
   useEffect(() => { if (!document.createElement('canvas').getContext('webgl2')) setWebgl(false) }, [])
   useEffect(() => { if (!s.notice) return; const t = setTimeout(() => ui().set({ notice: '' }), 5000); return () => clearTimeout(t) }, [s.notice])
   const [a, b, c] = THEMES[s.theme].css
@@ -124,7 +126,8 @@ function Hud() {
   const byHand = s.camera === 'on' && s.hands > 0
   const lit = s.active ?? (byHand ? null : s.tool)
   const info = TOOLS.find((t) => t.id === lit)
-  const hint = s.camera === 'on' && !s.hands && !s.active ? 'Show a hand to the camera'
+  const hint = s.silent && !s.muted ? 'Tap anywhere to turn the music on'
+    : s.camera === 'on' && !s.hands && !s.active ? 'Show a hand to the camera'
     : info ? (byHand ? info.byHand : info.byPointer) : 'Pinch, make a fist, open your palm, or bring in a second hand'
   return (
     <>

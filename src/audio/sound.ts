@@ -1,13 +1,30 @@
 import type { ThemeId } from '../core/themes.ts'
+import { ui } from '../core/store.ts'
 
-/** Everything is synthesised live: no samples to download, nothing to license. */
-interface Score { root: number; chord: number[]; notes: number[]; wave: OscillatorType; cutoff: number; pace: number }
-/** Each theme holds one wide chord while chimes wander over it. Everything is a ratio of the root, so it always agrees. */
-const score = (root: number, chord: number[], notes: number[], wave: OscillatorType, cutoff: number, pace: number): Score => ({ root, chord, notes: notes.map((n) => n * root), wave, cutoff, pace })
+/**
+ * Music is a finished track per theme (composed by scripts/music.py), so even a slow device plays it cleanly.
+ * Gesture sounds are made live on top, from notes in the key of that track.
+ */
+interface Score { file: string; loop: number; root: number; notes: number[] }
+const hz = (midi: number) => 440 * 2 ** ((midi - 69) / 12)
+/** Loop length is bars * 4 * 60 / bpm, as in scripts/music.py. */
+const score = (file: string, bpm: number, root: number, notes: number[]): Score => ({ file: `${import.meta.env.BASE_URL}music/${file}.mp3`, loop: (64 * 60) / bpm, root: hz(root), notes: notes.map(hz) })
 const SCORE: Record<ThemeId, Score> = {
-  galaxy: score(110, [1, 1.5, 2.25, 3], [2, 2.25, 2.5, 3, 3.75, 4, 4.5, 5, 6], 'sawtooth', 520, 1),
-  fire: score(98, [1, 1.5, 1.782, 2.378], [2, 2.378, 2.67, 3, 3.564, 4, 4.757, 5.34, 6], 'sawtooth', 680, 0.7),
-  ocean: score(87.3, [1, 1.5, 1.875, 2.5], [2, 2.25, 2.5, 3, 3.75, 4, 4.5, 5, 7.5], 'triangle', 900, 1),
+  galaxy: score('galaxy', 88, 45, [57, 61, 64, 66, 69, 73, 76, 78, 81]),
+  fire: score('fire', 104, 38, [62, 65, 67, 69, 74, 77, 79, 81, 86]),
+  ocean: score('ocean', 72, 41, [53, 57, 60, 62, 65, 69, 72, 74, 77]),
+}
+/** Seconds of overlap at each end of a file; looping inside it hides the silence that MP3 adds. */
+const PAD = 0.25
+const files = new Map<ThemeId, Promise<ArrayBuffer>>()
+/** Safe to call early: only downloads. */
+export function fetchMusic(t: ThemeId) {
+  let f = files.get(t)
+  if (!f) {
+    f = fetch(SCORE[t].file).then((r) => { if (!r.ok) throw new Error(`music ${r.status}`); return r.arrayBuffer() })
+    f.catch(() => files.delete(t)); files.set(t, f)
+  }
+  return f
 }
 interface Live { hole: number; mass: number; stretch: number; chaos: number; growing: number; x: number; y: number }
 
@@ -17,7 +34,7 @@ class Sound {
   level = 0
   private master!: GainNode; private mix!: GainNode; private music!: GainNode
   private room!: GainNode; private echo!: GainNode
-  private filter!: BiquadFilterNode; private bend!: ConstantSourceNode; private pads: OscillatorNode[] = []
+  private filter!: BiquadFilterNode; private tracks = new Map<ThemeId, Promise<GainNode>>()
   private hole!: GainNode; private growl!: OscillatorNode; private growlTone!: BiquadFilterNode; private wind!: BiquadFilterNode
   private charge!: OscillatorNode; private chargeGain!: GainNode
   private strings: OscillatorNode[] = []; private stringGain!: GainNode; private stringTone!: BiquadFilterNode
@@ -25,13 +42,16 @@ class Sound {
   private analyser!: AnalyserNode; private bins!: Uint8Array<ArrayBuffer>
   private tap!: MediaStreamAudioDestinationNode; private noise!: AudioBuffer
   private theme: ThemeId = 'galaxy'; private muted = false
-  private nextNote = 0; private lastTry = 0; private nextCrackle = 0; private lastSet = 0; private rung = -1; private pulled = 0
+  private lastTry = 0; private stopped = 0; private nextCrackle = 0; private lastSet = 0; private rung = -1; private pulled = 0
 
   /** Call from a click: browsers keep audio silent until then. */
   start() {
-    if (this.ctx) { void this.ctx.resume(); return }
+    // Without this an iPhone on silent, or one whose camera is open, plays nothing.
+    const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
+    if (session) try { session.type = 'playback' } catch { /* older Safari */ }
+    if (this.ctx) { if (this.ctx.state !== 'running') void this.ctx.resume().catch(() => {}); return }
     let c: AudioContext
-    try { c = new AudioContext({ latencyHint: 'interactive' }) } catch { return }
+    try { c = new AudioContext({ latencyHint: 'balanced' }) } catch { return }
     this.ctx = c
     const gain = (v: number, ...to: AudioNode[]) => { const g = c.createGain(); g.gain.value = v; to.forEach((t) => g.connect(t)); return g }
     const filter = (type: BiquadFilterType, f: number, q: number, ...to: AudioNode[]) => { const b = c.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; to.forEach((t) => b.connect(t)); return b }
@@ -65,12 +85,8 @@ class Sound {
     left.connect(right); right.connect(back); left.connect(pan(-0.75, gain(0.5, this.mix, this.room))); right.connect(pan(0.75, gain(0.5, this.mix, this.room)))
     this.echo = gain(0.5, tone)
 
-    // The music: four voices, each a slightly detuned pair.
-    this.music = gain(1, this.mix)
-    this.filter = filter('lowpass', 520, 2.5, this.music, gain(0.5, this.room))
-    this.bend = c.createConstantSource(); this.bend.offset.value = 0; this.bend.start()
-    const pad = gain(0.044, this.filter)
-    for (let i = 0; i < 8; i++) { const o = osc('sawtooth', 110, pad, i % 2 ? 7 : -7); this.bend.connect(o.detune); this.pads.push(o) }
+    // The music passes through one filter that the hands play with.
+    this.music = gain(1, this.mix); this.filter = filter('lowpass', 18000, 0.6, this.music)
 
     // Black hole: a growl that flutters, with wind falling into it.
     this.hole = gain(0, this.mix, gain(0.25, this.room))
@@ -100,19 +116,35 @@ class Sound {
   setTheme(t: ThemeId) {
     this.theme = t; if (!this.ctx) return
     const now = this.ctx.currentTime
-    this.pads.forEach((o, i) => { o.type = SCORE[t].wave; o.frequency.setTargetAtTime(SCORE[t].root * SCORE[t].chord[i >> 1], now, 0.6) })
     for (const k of Object.keys(this.beds) as ThemeId[]) this.beds[k].gain.setTargetAtTime(k === t ? 1 : 0, now, 0.9)
+    void this.track(t).catch(() => {})
+    for (const [k, g] of this.tracks) void g.then((g) => g.gain.setTargetAtTime(k === this.theme ? 0.5 : 0, this.ctx!.currentTime, 0.35), () => {})
+  }
+  /** Each track starts once and then keeps looping; changing theme only cross-fades. */
+  private track(t: ThemeId) {
+    let g = this.tracks.get(t)
+    if (!g) {
+      const c = this.ctx!
+      g = fetchMusic(t).then((b) => c.decodeAudioData(b.slice(0))).then((buffer) => {
+        const src = c.createBufferSource(), out = c.createGain(); out.gain.value = 0
+        src.buffer = buffer; src.loop = true; src.loopStart = PAD; src.loopEnd = PAD + SCORE[t].loop
+        src.connect(out).connect(this.filter); src.start(0, PAD); return out
+      })
+      g.catch(() => this.tracks.delete(t)); this.tracks.set(t, g)
+    }
+    return g
   }
 
   update(l: Live) {
     const c = this.ctx; if (!c) { this.level *= 0.9; return }
-    if (c.state !== 'running') {                              // some browsers pause sound on their own; keep asking for it back
+    if (c.state !== 'running') {                              // the browser is holding the sound back: keep asking, and tell the person
       this.level *= 0.9
-      if (performance.now() - this.lastTry > 1000) { this.lastTry = performance.now(); void c.resume() }
+      const now = performance.now(); this.stopped ||= now
+      if (now - this.lastTry > 1000) { this.lastTry = now; void c.resume().catch(() => {}); if (now - this.stopped > 1000 && !ui().silent) ui().set({ silent: true }) }
       return
     }
+    this.stopped = 0; if (ui().silent) ui().set({ silent: false })
     const t = c.currentTime, s = SCORE[this.theme]
-    this.play(t, l, s)
 
     // Holding a pinch climbs the scale, one note at a time.
     if (l.growing > 0.05) {
@@ -126,13 +158,12 @@ class Sound {
     if (t - this.lastSet > 0.03) {                            // 30 control updates a second are plenty; the audio thread smooths them
       this.lastSet = t
       const set = (p: AudioParam, v: number, k = 0.06) => p.setTargetAtTime(v, t, k)
-      set(this.filter.frequency, Math.max(120, s.cutoff * 2 ** (l.y * 0.9 + Math.max(l.stretch, 0) * 1.3 - l.hole * 1.4)))
-      set(this.bend.offset, -l.hole * 220 + l.stretch * 260 + l.chaos * 14)
+      set(this.filter.frequency, 18000 * 2 ** (-l.hole * 3.6))      // a black hole swallows the highs, never the tune
       set(this.hole.gain, l.hole * 0.17); set(this.growlTone.frequency, 110 + 260 * l.mass); set(this.wind.frequency, 260 + 1100 * l.mass, 0.2)
       const root = s.root * 2
       set(this.charge.frequency, root * (1 + l.growing * 0.75)); set(this.chargeGain.gain, l.growing > 0 ? 0.035 : 0, 0.05)
       set(this.stringGain.gain, Math.min(1, pull * 1.4) * 0.55, 0.12); set(this.stringTone.frequency, 700 + pull * 2200)
-      this.strings.forEach((o, i) => set(o.frequency, root * [1, 1.5, 2, 3][i] * 2 ** (l.stretch * 260 / 1200), 0.09))
+      this.strings.forEach((o, i) => set(o.frequency, root * [1, 1.5, 2, 3][i], 0.09))
       if (this.theme === 'fire' && t > this.nextCrackle) { this.nextCrackle = t + 0.03 + Math.random() ** 2 * 0.35; this.burst(1600 + Math.random() * 4200, 0.05 + Math.random() * 0.12, 0.018 + Math.random() * 0.03, 'bandpass', Math.random() * 1.6 - 0.8) }
       this.analyser.getByteFrequencyData(this.bins)
       let e = 0; for (let i = 1; i < 60; i++) e += this.bins[i]
@@ -140,23 +171,6 @@ class Sound {
       this.level += (target - this.level) * (target > this.level ? 0.55 : 0.14)
     }
   }
-  /** Chimes at an unhurried, uneven pace, placed on the audio clock so a busy frame never makes them stumble. */
-  private play(t: number, l: Live, s: Score) {
-    if (t < this.nextNote) return
-    this.nextNote = t + (0.35 + Math.random() * 1.5) * s.pace
-    if (l.hole < 0.3) this.chime(s.notes[(Math.random() * s.notes.length) | 0], 0.05, Math.random() * 1.4 - 0.7, 1.6, t + 0.02)
-  }
-  private chime(f: number, v: number, side: number, len: number, at: number) {
-    const c = this.ctx!, p = c.createStereoPanner(), dry = c.createGain(); p.pan.value = side; dry.gain.value = 0.35
-    p.connect(this.room); p.connect(dry).connect(this.music)
-    ;[[1, 1], [2.756, 0.32], [5.404, 0.12]].forEach(([r, a]) => {
-      const o = c.createOscillator(), g = c.createGain(), end = at + len / Math.sqrt(r); o.frequency.value = f * r
-      g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(v * a, at + 0.006); g.gain.exponentialRampToValueAtTime(1e-4, end)
-      o.connect(g).connect(p); o.start(at); o.stop(end)
-      if (r === 1) o.onended = () => { p.disconnect(); dry.disconnect() }
-    })
-  }
-
   /** Two-operator FM bell: bright at the strike, pure as it rings. */
   private bell(f: number, v: number, side: number, len: number, at: number) {
     const c = this.ctx!, o = c.createOscillator(), m = c.createOscillator(), depth = c.createGain(), g = c.createGain(), p = c.createStereoPanner()
@@ -164,7 +178,7 @@ class Sound {
     depth.gain.setValueAtTime(f * 2.1, at); depth.gain.exponentialRampToValueAtTime(f * 0.02, at + len * 0.35)
     g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(v, at + 0.004); g.gain.exponentialRampToValueAtTime(1e-4, at + len)
     p.pan.value = Math.max(-1, Math.min(1, side))
-    o.connect(g).connect(p); p.connect(this.music); p.connect(this.echo); p.connect(this.room)
+    o.connect(g).connect(p); p.connect(this.mix); p.connect(this.echo); p.connect(this.room)
     o.start(at); m.start(at); o.stop(at + len); m.stop(at + len); o.onended = () => p.disconnect()
   }
   private burst(freq: number, v: number, len: number, type: BiquadFilterType, side = 0, to?: number) {
@@ -185,7 +199,7 @@ class Sound {
     const c = this.ctx; if (!c) return
     const t = c.currentTime, o = c.createOscillator(), g = c.createGain(), v = Math.min(power, 1.4), n = SCORE[this.theme].notes
     // The music ducks out of the way, then swells back in.
-    this.music.gain.cancelScheduledValues(t); this.music.gain.setValueAtTime(0.12, t); this.music.gain.setTargetAtTime(1, t + 0.35, 0.7)
+    this.music.gain.cancelScheduledValues(t); this.music.gain.setValueAtTime(0.25, t); this.music.gain.setTargetAtTime(1, t + 0.3, 0.45)
     o.frequency.setValueAtTime(170, t); o.frequency.exponentialRampToValueAtTime(44, t + 0.22); o.frequency.exponentialRampToValueAtTime(27, t + 1.8)
     g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.85 * v, t + 0.005); g.gain.exponentialRampToValueAtTime(1e-4, t + 2.4)
     o.connect(g).connect(this.mix); o.start(t); o.stop(t + 2.4); o.onended = () => g.disconnect()
