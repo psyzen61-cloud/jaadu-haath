@@ -1,0 +1,30 @@
+import { create } from 'zustand'
+import type { ThemeId } from './themes.ts'
+
+export type Tool = 'star' | 'hole' | 'nova' | 'stretch'
+export type CameraState = 'off' | 'starting' | 'on' | 'failed'
+
+interface UI {
+  entered: boolean
+  theme: ThemeId
+  tool: Tool
+  /** What is happening in the scene right now, from a hand or a pointer. */
+  active: Tool | null
+  camera: CameraState
+  cameraError: string
+  hands: number
+  preview: boolean
+  muted: boolean
+  hidden: boolean
+  help: boolean
+  recording: number | null
+  clip: { url: string; blob: Blob; name: string } | null
+  notice: string
+  set: (p: Partial<UI>) => void
+}
+export const useUI = create<UI>((set) => ({
+  entered: false, theme: 'galaxy', tool: 'star', active: null,
+  camera: 'off', cameraError: '', hands: 0, preview: true,
+  muted: false, hidden: false, help: false, recording: null, clip: null, notice: '', set,
+}))
+export const ui = () => useUI.getState()
